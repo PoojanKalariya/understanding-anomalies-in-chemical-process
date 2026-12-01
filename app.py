@@ -589,13 +589,13 @@ def build_response_overview(
             row=row,
             col=1,
         )
-        figure.update_yaxes(row=row, col=1, zeroline=True, zerolinecolor="#d1d5db")
+        figure.update_yaxes(row=row, col=1, zeroline=True, zerolinecolor="#d1d5db", automargin="left")
 
     event_times = pd.to_datetime(data["Time"], format="%H:%M:%S")
     add_event_regions(figure, event_times, events, row="all")
     figure.update_layout(
         height=600,
-        margin=dict(l=85, r=12, t=8, b=38),
+        margin=dict(l=20, r=12, t=8, b=38),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         showlegend=False,
