@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="plotly.min.js"></script>
+<style>
+html,body,#frame{margin:0;width:100%;height:100%;font-family:system-ui,sans-serif}
+#frame{position:relative} #chart{position:absolute;left:70px;width:calc(100% - 70px);height:100%}
+.sensor{position:absolute;z-index:2;left:0;width:64px;transform:translateY(-50%);padding:1px;border:1px solid transparent;border-radius:3px;background:rgba(100,148,220,.25);color:var(--sensor-text,#31333f);font:12px system-ui;cursor:pointer}
+.sensor:hover{filter:brightness(.92)}
+.sensor[aria-pressed="true"]{background:#1d4ed8;color:#fff;font-weight:600}
+.sensor:focus-visible{outline:2px solid #2563eb;outline-offset:1px}
+</style></head><body><div id="frame"><div id="chart"></div><div id="labels"></div></div>
+<script>
+const send=(type,extra={})=>window.parent.postMessage({isStreamlitMessage:true,type,...extra},"*");
+const chart=document.getElementById("chart"), labels=document.getElementById("labels");
+let lastArgs=null, sequence=0;
+function render(args,theme){
+  lastArgs=args;
+  const fig=args.figure, height=fig.layout.height, margin=fig.layout.margin;
+  fig.layout.font={...fig.layout.font,color:theme?.textColor || "#31333f"};
+  labels.replaceChildren();
+  args.sensors.forEach((sensor,i)=>{
+      const axis=fig.layout[i===0?"yaxis":`yaxis${i+1}`];
+      const midpoint=(axis.domain[0]+axis.domain[1])/2;
+      const button=document.createElement("button");
+      button.className="sensor"; button.textContent=sensor;
+      button.setAttribute("aria-label",`Inspect ${sensor}`);
+      button.setAttribute("aria-pressed",String(sensor===args.selected));
+      button.style.top=`${margin.t+(1-midpoint)*(height-margin.t-margin.b)}px`;
+      button.onclick=()=>send("streamlit:setComponentValue",{value:{sensor,token:`${Date.now()}-${++sequence}`},dataType:"json"});
+      labels.appendChild(button);
+  });
+  Plotly.react(chart,fig.data,fig.layout,{responsive:true,displayModeBar:true});
+  send("streamlit:setFrameHeight",{height});
+}
+window.addEventListener("message",e=>{
+  if(e.data.type==="streamlit:render"){
+    document.documentElement.style.setProperty("--sensor-text",e.data.theme?.textColor || "#31333f");
+    render(e.data.args,e.data.theme);
+  }
+});
+window.addEventListener("resize",()=>{if(lastArgs)Plotly.Plots.resize(chart)});
+send("streamlit:componentReady",{apiVersion:1});
+send("streamlit:setFrameHeight",{height:600});
+</script></body></html>

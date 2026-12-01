@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import json
+import logging
 from html import escape
 
 import numpy as np
@@ -23,7 +25,11 @@ from sensors import REQUIRED_SENSORS
 st.set_page_config(page_title="Batch Distillation Sensor Explorer", layout="wide")
 
 DATA_DIR = Path(__file__).with_name("batch_distillation_dataset")
+logger = logging.getLogger(__name__)
 CLOCK_PATTERN = re.compile(r"^\d{2}:\d{2}:\d{2}$")
+SENSOR_BLUE = "#2563EB"
+DOCUMENTED_SENSOR_RED = "#DC2626"
+NORMAL_GREY = "#9CA3AF"
 SENSOR_DESCRIPTIONS = {
     "FT703": "Flow in the top product stream",
     "FT704": "Flow in the reflux stream",
@@ -158,9 +164,12 @@ def annotation_state_counts(events: list[dict]) -> dict[str, int]:
 def show_unresolved_warning(events: list[dict]) -> None:
     counts = annotation_state_counts(events)
     if counts["unresolved"]:
-        st.warning(
-            f"{counts['unresolved']} of {counts['total']} annotation intervals could not be mapped reliably and are not shaded."
-        )
+        logger.warning("%s of %s annotation intervals are unresolved and not shaded", counts["unresolved"], counts["total"])
+        for event in events:
+            if not event["valid"]:
+                logger.warning("Unresolved annotation %s (%s): %r–%r: %s", event["anomaly_id"], event["key"], event["start"], event["end"], event["issue"])
+            if event["list_mismatch"]:
+                logger.warning("Annotation %s (%s) has mismatched start/end list lengths", event["anomaly_id"], event["key"])
 
 
 def build_chart(data: pd.DataFrame, sensor: str, events: list[dict], selected_event: dict | None) -> go.Figure:
@@ -335,9 +344,9 @@ def show_event_info(event: dict) -> None:
     """Present only what the selected annotation documents."""
     st.subheader("Selected annotation")
     if not event["valid"]:
-        st.warning(event["issue"])
+        logger.warning("Unresolved annotation %s: %s", event["key"], event["issue"])
     if event["list_mismatch"]:
-        st.caption("This entry has different numbers of start and end values; it is retained without correction.")
+        logger.warning("Annotation %s has mismatched start/end list lengths", event["key"])
 
     left, middle, right = st.columns(3)
     left.metric("Anomaly ID", event["anomaly_id"] or "Missing")
@@ -571,7 +580,7 @@ def build_response_overview(
                 y=scaled,
                 customdata=render_data[sensor],
                 mode="lines",
-                line=dict(color="#dc2626" if documented else "#2563eb", width=2.1 if documented else 1.05),
+                line=dict(color=DOCUMENTED_SENSOR_RED if documented else SENSOR_BLUE, width=2.1 if documented else 1.05),
                 hovertemplate=(
                     "Time: %{x|%H:%M:%S}<br>Baseline-relative response: %{y:.3f}"
                     "<br>Original value: %{customdata}<extra>" + sensor + "</extra>"
@@ -580,13 +589,15 @@ def build_response_overview(
             row=row,
             col=1,
         )
-        figure.update_yaxes(title_text=sensor, row=row, col=1, zeroline=True, zerolinecolor="#d1d5db")
+        figure.update_yaxes(row=row, col=1, zeroline=True, zerolinecolor="#d1d5db")
 
     event_times = pd.to_datetime(data["Time"], format="%H:%M:%S")
     add_event_regions(figure, event_times, events, row="all")
     figure.update_layout(
-        height=1060,
-        margin=dict(l=45, r=24, t=16, b=38),
+        height=600,
+        margin=dict(l=85, r=12, t=8, b=38),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         showlegend=False,
         hovermode="x unified",
     )
@@ -609,7 +620,7 @@ def build_detailed_sensor_chart(
     figure = go.Figure(
         go.Scatter(
             x=chart_data["plot_time"], y=chart_data[sensor], mode="lines",
-            line=dict(color="#2563eb", width=1.6),
+            line=dict(color=SENSOR_BLUE, width=1.6),
             hovertemplate="Time: %{x|%H:%M:%S}<br>Value: %{y}<extra></extra>",
         )
     )
@@ -644,12 +655,12 @@ def build_sensor_comparison_chart(
     figure = go.Figure()
     figure.add_trace(go.Scatter(
         x=anomalous_elapsed, y=anomalous_data[sensor], mode="lines", name="Anomalous Run",
-        line=dict(color="#d55e00", width=2, dash="solid"),
+        line=dict(color=SENSOR_BLUE, width=2, dash="solid"),
         hovertemplate="Anomalous<br>Elapsed: %{x:.2f} min<br>Value: %{y}<extra></extra>",
     ))
     figure.add_trace(go.Scatter(
         x=normal_elapsed, y=normal_data[sensor], mode="lines", name="Normal Run",
-        line=dict(color="#0072b2", width=2, dash="solid"),
+        line=dict(color=NORMAL_GREY, width=2, dash="solid"),
         hovertemplate="Normal<br>Elapsed: %{x:.2f} min<br>Value: %{y}<extra></extra>",
     ))
     add_event_regions(figure, anomalous_elapsed, events)
@@ -690,11 +701,24 @@ def clear_sensor_detail() -> None:
     st.session_state["detail_sensor_choice"] = None
     st.session_state["compare_with_normal"] = False
     st.session_state.pop("normal_recording_choice", None)
+    st.session_state.pop("focus_sensor_detail", None)
+
+
+def request_sensor_detail_focus() -> None:
+    """Request a one-time scroll only after an explicit sensor selection."""
+    if st.session_state.get("detail_sensor_choice") is not None:
+        st.session_state["focus_sensor_detail"] = True
+
+
+def select_detail_sensor(sensor: str) -> None:
+    st.session_state["detail_sensor_choice"] = sensor
+    request_sensor_detail_focus()
 
 
 def select_anomaly_card(op: str, card_key: str) -> None:
     """Use a native button callback so the full card remains the selection target."""
     st.session_state["nav_selected_op"] = op
+    st.session_state["nav_selection_type"] = "anomaly"
     st.session_state["nav_selected_card"] = card_key
     clear_sensor_detail()
 
@@ -722,19 +746,34 @@ def treemap_nodes(catalog: dict[str, list[dict]]) -> list[dict]:
 
 
 def apply_treemap_selection(selection: str | None, catalog: dict[str, list[dict]]) -> bool:
-    """Accept only a known leaf, clearing details only for a changed selection."""
+    """Accept a known OP parent or leaf, clearing details on changes."""
+    if selection in catalog and catalog[selection]:
+        if (st.session_state.get("nav_selection_type"), st.session_state.get("nav_selected_op")) != ("operating_point", selection):
+            st.session_state["nav_selected_op"] = selection
+            st.session_state["nav_selection_type"] = "operating_point"
+            st.session_state["nav_selected_card"] = None
+            clear_sensor_detail()
+            return True
+        return False
     for op, cards in catalog.items():
         for card in cards:
             if selection == f"{op}::{card['key']}":
-                if (st.session_state.get("nav_selected_op"), st.session_state.get("nav_selected_card")) != (op, card["key"]):
+                if (st.session_state.get("nav_selection_type", "anomaly"), st.session_state.get("nav_selected_op"), st.session_state.get("nav_selected_card")) != ("anomaly", op, card["key"]):
                     select_anomaly_card(op, card["key"])
                     return True
                 return False
     return False
 
 
+def op_overview_events(cards: list[dict], recording_path: str) -> tuple[list[dict], list[dict]]:
+    """Return documented transient/permanent events and unclassified events for one recording."""
+    events = [event for card in cards if card["recording_path"] == recording_path for event in card["events"]]
+    eligible = [event for event in events if str(event["category"] or "").strip().casefold() in {"transient", "permanent"}]
+    unclassified = [event for event in events if str(event["category"] or "").strip().casefold() not in {"transient", "permanent", "recurrent"}]
+    return eligible, unclassified
+
+
 st.title("Chemical Process Anomaly Explorer")
-st.caption("Explore how sensor readings respond to disturbances in a batch distillation process, from documented anomalies to detailed signal behavior.")
 
 operating_points = sorted(path.name for path in DATA_DIR.glob("OP*") if path.is_dir())
 if not operating_points:
@@ -752,31 +791,47 @@ if selected_op not in catalog or not catalog[selected_op]:
         st.stop()
     st.session_state["nav_selected_op"] = selected_op
 cards = catalog[selected_op]
-if st.session_state.get("nav_selected_card") not in {card["key"] for card in cards}:
+selection_type = st.session_state.get("nav_selection_type", "anomaly")
+if selection_type == "anomaly" and st.session_state.get("nav_selected_card") not in {card["key"] for card in cards}:
     st.session_state["nav_selected_card"] = cards[0]["key"]
 
-st.subheader("Operating points and anomalies")
-st.caption("Each anomaly has equal weight; operating-point area reflects its anomaly count.")
-treemap_component = components.declare_component("anomaly_treemap", path=str(Path(__file__).parent / "components" / "anomaly_treemap"))
-selection = treemap_component(nodes=treemap_nodes(catalog), selected=f"{selected_op}::{st.session_state['nav_selected_card']}", key="hierarchical_treemap", default=None)
+treemap_column, overview_column = st.columns(2, gap="medium")
+with treemap_column:
+    st.subheader("Operating points and anomalies")
+    treemap_component = components.declare_component("anomaly_treemap", path=str(Path(__file__).parent / "components" / "anomaly_treemap"))
+    selected_node = selected_op if selection_type == "operating_point" else f"{selected_op}::{st.session_state['nav_selected_card']}"
+    selection = treemap_component(nodes=treemap_nodes(catalog), selected=selected_node, key="hierarchical_treemap", default=None)
 if apply_treemap_selection(selection, catalog):
     selected_op = st.session_state["nav_selected_op"]
     cards = catalog[selected_op]
     st.rerun()
 
-selected_card = next(card for card in cards if card["key"] == st.session_state["nav_selected_card"])
-description = short_text(selected_card["perturbations"][0], 140) if selected_card["perturbations"] else "No disturbance description"
-st.caption(f"**{selected_op} · {short_anomaly_id(selected_card['anomaly_id'])}**  |  {', '.join(selected_card['categories']) or 'Category unspecified'}  |  {description}  |  Sensors: {', '.join(selected_card['sensors']) or 'unspecified'}")
-show_unresolved_warning(selected_card["events"])
-
-st.divider()
-st.header("Sensor Responses")
+if selection_type == "operating_point":
+    recording_paths = sorted({card["recording_path"] for card in cards})
+    if len(recording_paths) > 1:
+        selected_path = overview_column.selectbox("Anomalous recording", recording_paths, key=f"op_recording_{selected_op}", format_func=lambda path: Path(path).name)
+    else:
+        selected_path = recording_paths[0]
+    op_events, unclassified_events = op_overview_events(cards, selected_path)
+    relevant_cards = [card for card in cards if card["recording_path"] == selected_path]
+    selected_card = {
+        "key": f"op::{selected_op}::{Path(selected_path).stem}", "recording_path": selected_path,
+        "anomaly_id": None, "events": op_events,
+        "sensors": sorted({event["affected_sensor"] for event in op_events if event["affected_sensor"]}),
+        "categories": [],
+    }
+else:
+    selected_card = next(card for card in cards if card["key"] == st.session_state["nav_selected_card"])
+with treemap_column:
+    st.caption(selected_op if selection_type == "operating_point" else f"{selected_op} · {short_anomaly_id(selected_card['anomaly_id'])}")
+    show_unresolved_warning([event for card in relevant_cards for event in card["events"]] if selection_type == "operating_point" else selected_card["events"])
+    if selection_type == "operating_point" and unclassified_events:
+        logger.warning("%s: %s unclassified intervals excluded from OP shading", selected_op, len(unclassified_events))
 
 valid_events = [event for event in selected_card["events"] if event["valid"]]
 if not valid_events:
-    st.warning("This anomaly has no reliably mapped intervals, so no event regions are drawn.")
-    with st.expander("Annotation details"):
-        show_event_info(selected_card["events"][0])
+    logger.warning("No valid eligible intervals available for %s (%s)", selected_op, selection_type)
+    st.error("The sensor overview is unavailable for this selection.")
     st.stop()
 
 selected_recording_path = Path(selected_card["recording_path"])
@@ -791,11 +846,11 @@ if not documented_sensors:
     documented_sensors = sorted({event["affected_sensor"] for event in valid_events if event["affected_sensor"] in REQUIRED_SENSORS})
 
 categories = {str(category).strip().lower() for category in selected_card["categories"]}
-full_timeline = len(valid_events) > 1 and "transient" not in categories
+full_timeline = selection_type == "operating_point" or (len(valid_events) > 1 and "transient" not in categories)
 active_events = valid_events
 if not full_timeline and len(valid_events) > 1:
     event_keys = [event["key"] for event in valid_events]
-    selected_event_key = st.selectbox(
+    selected_event_key = overview_column.selectbox(
         "Annotated interval",
         event_keys,
         key=f"transient_interval_{selected_card['key']}",
@@ -812,14 +867,10 @@ if st.session_state.get("detail_scope") != detail_scope:
     st.session_state["detail_scope"] = detail_scope
     clear_sensor_detail()
 
-if full_timeline:
-    st.caption("Compare all 11 sensor signals across the recording; all valid occurrences of this recurrent anomaly are shown.")
-else:
-    st.caption("Compare all 11 sensor signals around the selected anomaly. Documented sensors are highlighted; select any sensor for a detailed view.")
-
-controls_left, controls_right = st.columns([1, 1])
-with controls_left:
-    overview_range = st.select_slider(
+with overview_column:
+    st.subheader(f"{selected_op} — Sensor Overview" if selection_type == "operating_point" else "Sensor Responses")
+    overview_placeholder = st.container()
+    overview_range = "Full Run" if selection_type == "operating_point" else st.select_slider(
         "Context (seconds)", options=[*range(0, 901, 30), "Full Run"],
         value="Full Run" if full_timeline else 300,
         format_func=lambda value: value if isinstance(value, str) else f"{value} seconds",
@@ -829,21 +880,7 @@ with controls_left:
     context_seconds = 300 if isinstance(overview_range, str) or full_timeline else overview_range
     if full_timeline and overview_range != "Full Run":
         st.caption("All valid occurrences remain visible across the full recording.")
-with controls_right:
-    detailed_sensor = st.selectbox(
-        "Inspect sensor", [None, *REQUIRED_SENSORS], key="detail_sensor_choice",
-        format_func=lambda sensor: "Select a sensor…" if sensor is None else sensor,
-    )
-
-with st.expander("How overview scaling works"):
-    st.write(
-        "For each sensor, the baseline is up to 300 seconds immediately before the selected event start "
-        "(or the available pre-event samples if fewer). The plotted response is "
-        "`(value − pre-event median) / (1.4826 × pre-event MAD)`. For a nearly constant baseline, "
-        "the fallback scale is 1% of the absolute pre-event median, with a minimum of `1e-6`. "
-        "At zero seconds of display context, up to 30 seconds before the event are still used for scaling. "
-        "No during-event or post-event samples are used for the baseline."
-    )
+detailed_sensor = st.session_state.get("detail_sensor_choice")
 
 overview, scaling_methods, render_stride = build_response_overview(
     selected_recording,
@@ -854,27 +891,27 @@ overview, scaling_methods, render_stride = build_response_overview(
     baseline_seconds=min(300, max(30, context_seconds)),
     normal_reference=normal_reference_data,
 )
-st.plotly_chart(overview, width="stretch")
-if normal_reference_path:
-    st.caption(
-        f"No pre-event sample exists before the first annotated occurrence; scaling uses the same-OP normal recording "
-        f"{normal_reference_path.name} as a reference distribution. Recording clocks are not aligned."
+sensor_component = components.declare_component("sensor_overview", path=str(Path(__file__).parent / "components" / "sensor_overview"))
+with overview_placeholder:
+    sensor_click = sensor_component(
+        figure=json.loads(overview.to_json()), sensors=REQUIRED_SENSORS,
+        selected=detailed_sensor, key="sensor_overview_component", default=None,
     )
-if render_stride > 1:
-    st.caption(f"Full-recording overview is sampled every {render_stride} seconds for display; interval shading uses the original timestamps.")
-fallback_sensors = [method.split(":", 1)[0] for method in scaling_methods if "fallback" in method or "no pre-event" in method]
-if fallback_sensors:
-    st.caption("Pre-event baseline safeguard used for: " + ", ".join(fallback_sensors) + ".")
-
+if isinstance(sensor_click, dict) and sensor_click.get("token") != st.session_state.get("last_sensor_click"):
+    if sensor_click.get("sensor") in REQUIRED_SENSORS and sensor_click.get("token"):
+        st.session_state["last_sensor_click"] = sensor_click["token"]
+        select_detail_sensor(sensor_click["sensor"])
+        st.rerun()
 if detailed_sensor is not None:
+    if st.session_state.pop("focus_sensor_detail", False):
+        st.html('<div id="sensor-detail-focus"></div><script>document.getElementById("sensor-detail-focus").scrollIntoView({block:"start",behavior:"instant"});</script>', unsafe_allow_javascript=True)
     detail_heading, close_detail = st.columns([6, 1])
     detail_heading.subheader(f"Sensor Detail — {detailed_sensor}")
-    detail_heading.caption("Inspect the selected sensor in its original measurement scale to explore changes during the anomaly and its behavior afterward.")
     close_detail.button("Close", key="close_sensor_detail", on_click=clear_sensor_detail, use_container_width=True)
 
     compare_normal = st.checkbox("Compare with normal", key="compare_with_normal", disabled=not normal_paths)
     detail_options = [*range(0, 901, 30), "Full Run"]
-    detail_range = st.select_slider(
+    detail_range = "Full Run" if selection_type == "operating_point" else st.select_slider(
         "Detail time range",
         options=detail_options,
         value="Full Run" if full_timeline else 300,
@@ -886,11 +923,13 @@ if detailed_sensor is not None:
     detail_context = 0 if detail_full_timeline else detail_range
 
     if compare_normal:
-        normal_path = st.selectbox(
-            "Normal recording", normal_paths, key="normal_recording_choice", format_func=lambda path: path.name,
-        )
+        if len(normal_paths) > 1:
+            normal_path = st.selectbox(
+                "Normal run", normal_paths, key="normal_recording_choice", format_func=lambda path: f"Run {normal_paths.index(path) + 1:02d}",
+            )
+        else:
+            normal_path = normal_paths[0]
         normal_data = load_recording(str(normal_path))
-        st.caption("Recordings are aligned by elapsed time from their respective starts; matching elapsed times do not necessarily indicate identical process states.")
         st.plotly_chart(
             build_sensor_comparison_chart(
                 selected_recording, normal_data, detailed_sensor, active_events, normal_path.name,
